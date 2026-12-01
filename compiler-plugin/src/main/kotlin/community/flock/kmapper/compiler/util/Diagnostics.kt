@@ -29,6 +29,10 @@ object Diagnostics : KtDiagnosticsContainer() {
         positioningStrategy = SourceElementPositioningStrategies.DEFAULT,
     )
 
+    val ValReassignment by error1<String>(
+        positioningStrategy = SourceElementPositioningStrategies.DEFAULT,
+    )
+
     override fun getRendererFactory(): BaseDiagnosticRendererFactory = DiagnosticRendererFactory
 
     context(container: KtDiagnosticsContainer)
@@ -73,6 +77,11 @@ private object DiagnosticRendererFactory : BaseDiagnosticRendererFactory() {
         it.put(
             factory = Diagnostics.MissingConstructorParameters,
             message = "Missing mapping for: {0}.",
+            rendererA = null
+        )
+        it.put(
+            factory = Diagnostics.ValReassignment,
+            message = "''{0}'' is a ''val'' and cannot be reassigned. Assigning a ''val'' is only supported directly inside a KMapper ''mapper'' block.",
             rendererA = null
         )
     }

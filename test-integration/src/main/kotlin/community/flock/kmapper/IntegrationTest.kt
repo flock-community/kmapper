@@ -42,6 +42,27 @@ class IntegrationTest(options: Options) {
         .add(File("src/main/kotlin", file, content()))
         .let { this }
 
+    /**
+     * Adds a file to a separate `lib` module without the KMapper plugin. The main module depends on
+     * it, so its classes reach the mapper as a compiled dependency instead of as sources.
+     */
+    fun libraryFile(file: String, content: () -> String): IntegrationTest {
+        if (files.none { it.path == "lib" }) {
+            files.add(libraryBuildGradle)
+            files.replaceAll {
+                when (it.name) {
+                    settingsGradle.name -> it.copy(content = it.content + "include(\"lib\")\n")
+                    "build.gradle.kts" -> it.copy(
+                        content = it.content.replace("dependencies {", "dependencies {\n    implementation(project(\":lib\"))")
+                    )
+                    else -> it
+                }
+            }
+        }
+        files.add(File("lib/src/main/kotlin", file, content()))
+        return this
+    }
+
     fun compileSuccess(assert: (String) -> Unit): IntegrationTest = this
         .compile()
         .build()
@@ -67,6 +88,23 @@ class IntegrationTest(options: Options) {
             |  }
             |}
             |rootProject.name = "kmapper"
+            |
+            """.trimMargin()
+        )
+
+        val libraryBuildGradle = File(
+            "lib",
+            "build.gradle.kts",
+            """
+            |plugins {
+            |    kotlin("jvm")
+            |}
+            |repositories {
+            |  mavenCentral()
+            |}
+            |kotlin {
+            |  jvmToolchain(21)
+            |}
             |
             """.trimMargin()
         )

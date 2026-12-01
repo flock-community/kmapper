@@ -8,7 +8,7 @@ KMapper is a Kotlin compiler plugin that provides code generation capabilities f
 
 ## Features
 
-- **Kotlin 2.0+ Support**: Built with K2 compiler support (Kotlin 2.4.20)
+- **Kotlin 2.0+ Support**: Built with K2 compiler support (Kotlin 2.4.21)
 - **Fluent DSL**: Intuitive assignment-based mapping syntax with `property = value`
 - **Compile-time Validation**: Ensures all required constructor parameters are mapped
 - **IR-Based Generation**: Uses Kotlin's IR (Intermediate Representation) for robust code generation
@@ -29,7 +29,7 @@ Add the plugin to your project's `build.gradle.kts`:
 build.gradle.kts
 ```kotlin
 plugins {
-    kotlin("jvm") version "2.4.20"
+    kotlin("jvm") version "2.4.21"
     id("community.flock.kmapper") version "0.0.0-SNAPSHOT"
 }
 ```
@@ -52,7 +52,7 @@ Load the KMapper Maven integration by adding it as a dependency of kotlin-maven-
 - Auto-register the KMapper Kotlin compiler plugin (transitively on the plugin classpath)
 - Ensure the runtime library (compiler-runtime) is on your project compile classpath
 
-Kotlin version used/tested: 2.4.20.
+Kotlin version used/tested: 2.4.21.
 
 Minimal setup:
 
@@ -74,7 +74,7 @@ Minimal setup:
     <plugin>
       <groupId>org.jetbrains.kotlin</groupId>
       <artifactId>kotlin-maven-plugin</artifactId>
-      <version>2.4.20</version>
+      <version>2.4.21</version>
         ...(other plugin configuration)
       <dependencies>
         <dependency>
@@ -90,7 +90,7 @@ Minimal setup:
 
 
 Troubleshooting:
-- Ensure kotlin-maven-plugin version is 2.4.20 (matching our tested Kotlin version).
+- Ensure kotlin-maven-plugin version is 2.4.21 (matching our tested Kotlin version).
 - Make sure the KMapper maven-plugin dependency is placed under kotlin-maven-plugin’s <dependencies> (not in the project <dependencies> section).
 - In multi-module builds, add the kotlin-maven-plugin configuration in each module that compiles Kotlin (you can use <pluginManagement> in the parent for reuse).
 - You can set a property <kmapper.version>0.0.0-SNAPSHOT</kmapper.version> and the extension will use it to resolve the runtime version if needed.
@@ -272,6 +272,33 @@ val dto: PersonDto = Person("John").mapper {
     lastName = null
 }
 // PersonDto(firstName=John, lastName=null)
+```
+
+A nullable nested object, enum, value class or list is converted when present and stays `null` otherwise:
+
+```kotlin
+data class Address(val street: String)
+data class Person(val name: String, val address: Address?)
+
+data class AddressDto(val street: String)
+data class PersonDto(val name: String, val address: AddressDto?)
+
+val dto: PersonDto = Person("John", null).mapper()
+// PersonDto(name=John, address=null)
+```
+
+### Subtypes
+
+A value is passed through as is whenever its type is a subtype of the parameter type, both for auto-mapped properties and for values assigned in the block:
+
+```kotlin
+interface Shape
+data class Circle(val radius: Int) : Shape
+
+class UserEntity(val name: String, val roles: MutableSet<String>, val shape: Circle)
+data class User(val name: String, val roles: Set<String>, val shape: Shape)
+
+val user: User = UserEntity("John", mutableSetOf("admin"), Circle(1)).mapper()
 ```
 
 ### Default Values
