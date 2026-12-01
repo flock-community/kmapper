@@ -1,18 +1,22 @@
-@file:OptIn(ObsoleteDescriptorBasedAPI::class)
-
 package community.flock.kmapper.compiler.ir
 
-import community.flock.kmapper.compiler.util.MessageCollectorUtil.info
 import org.jetbrains.kotlin.backend.common.extensions.IrPluginContext
 import org.jetbrains.kotlin.backend.common.lower.DeclarationIrBuilder
-import org.jetbrains.kotlin.cli.common.messages.MessageCollector
+import org.jetbrains.kotlin.descriptors.ClassKind
+import org.jetbrains.kotlin.descriptors.DescriptorVisibilities
+import org.jetbrains.kotlin.descriptors.Modality
 import org.jetbrains.kotlin.ir.UNDEFINED_OFFSET
-import org.jetbrains.kotlin.ir.ObsoleteDescriptorBasedAPI
-import org.jetbrains.kotlin.ir.builders.IrBuilder
+import org.jetbrains.kotlin.ir.builders.IrBuilderWithScope
+import org.jetbrains.kotlin.ir.builders.irBlock
 import org.jetbrains.kotlin.ir.builders.irCall
 import org.jetbrains.kotlin.ir.builders.irCallConstructor
 import org.jetbrains.kotlin.ir.builders.irGet
+import org.jetbrains.kotlin.ir.builders.irIfNull
+import org.jetbrains.kotlin.ir.builders.irImplicitCast
+import org.jetbrains.kotlin.ir.builders.irNull
 import org.jetbrains.kotlin.ir.builders.irReturn
+import org.jetbrains.kotlin.ir.builders.irTemporary
+import org.jetbrains.kotlin.ir.declarations.IrClass
 import org.jetbrains.kotlin.ir.declarations.IrConstructor
 import org.jetbrains.kotlin.ir.declarations.IrDeclarationOrigin
 import org.jetbrains.kotlin.ir.declarations.IrParameterKind
@@ -26,31 +30,45 @@ import org.jetbrains.kotlin.ir.expressions.IrGetValue
 import org.jetbrains.kotlin.ir.expressions.IrStatementOrigin
 import org.jetbrains.kotlin.ir.expressions.IrTypeOperatorCall
 import org.jetbrains.kotlin.ir.expressions.impl.IrFunctionExpressionImpl
+import org.jetbrains.kotlin.ir.symbols.impl.IrSimpleFunctionSymbolImpl
+import org.jetbrains.kotlin.ir.symbols.impl.IrValueParameterSymbolImpl
 import org.jetbrains.kotlin.ir.types.IrSimpleType
 import org.jetbrains.kotlin.ir.types.IrType
+import org.jetbrains.kotlin.ir.types.IrTypeProjection
+import org.jetbrains.kotlin.ir.types.IrTypeSystemContextImpl
 import org.jetbrains.kotlin.ir.types.classOrNull
-import org.jetbrains.kotlin.ir.types.isPrimitiveType
-import org.jetbrains.kotlin.ir.types.isString
+import org.jetbrains.kotlin.ir.types.isNullable
+import org.jetbrains.kotlin.ir.types.isSubtypeOf
 import org.jetbrains.kotlin.ir.types.makeNotNull
+import org.jetbrains.kotlin.ir.types.makeNullable
 import org.jetbrains.kotlin.ir.types.typeWith
 import org.jetbrains.kotlin.ir.util.classId
 import org.jetbrains.kotlin.ir.util.constructors
 import org.jetbrains.kotlin.ir.util.deepCopyWithSymbols
 import org.jetbrains.kotlin.ir.util.hasAnnotation
-import org.jetbrains.kotlin.ir.util.fqNameWhenAvailable
+import org.jetbrains.kotlin.ir.util.primaryConstructor
 import org.jetbrains.kotlin.ir.visitors.IrElementTransformerVoid
 import org.jetbrains.kotlin.name.CallableId
+import org.jetbrains.kotlin.name.ClassId
 import org.jetbrains.kotlin.name.FqName
 import org.jetbrains.kotlin.name.Name
+import org.jetbrains.kotlin.name.StandardClassIds
 
+/**
+ * Replaces every `mapper` call with a call to the constructor of the target type.
+ *
+ * Which mappings are possible is decided by `canConvert` in the FIR checker; [convert]
+ * generates the code for them and has to accept the same conversions.
+ */
 class KMapperIrBuildMapperVisitor(
     private val context: IrPluginContext,
-    private val collector: MessageCollector
 ) : IrElementTransformerVoid() {
 
     companion object {
         val KMAPPER_ANNOTATION_FQN = FqName("community.flock.kmapper.KMapper")
     }
+
+    private val typeSystem = IrTypeSystemContextImpl(context.irBuiltIns)
 
     override fun visitCall(expression: IrCall): IrExpression {
         val transformedCall = super.visitCall(expression)
@@ -63,197 +81,251 @@ class KMapperIrBuildMapperVisitor(
     }
 
     private fun createMapperImplementationFromCall(expression: IrCall): IrExpression {
-        collector.info("Creating mapper implementation from call")
-        val builder = DeclarationIrBuilder(context, expression.symbol)
+        val builder = DeclarationIrBuilder(context, expression.symbol, expression.startOffset, expression.endOffset)
 
         val receiverArgument = expression.arguments.getOrNull(0) ?: error("No extension receiver found for mapper call")
-        val callArgument = expression.arguments.getOrNull(1) as? IrFunctionExpression
+        val block = expression.arguments.getOrNull(1) as? IrFunctionExpression
 
-        val mapping = callArgument?.function
-            ?.body.let { it as? IrBlockBody }
+        val toType = expression.typeArguments[0] ?: error("Could not resolve target type for mapper")
+        val fromType = expression.typeArguments[1] ?: error("Could not resolve source type for mapper")
+        val toClass = toType.classOrNull?.owner ?: error("Could not resolve target class for mapper")
+        val fromClass = fromType.classOrNull?.owner
+
+        // Direct enum-to-enum mapping: use valueOf(name)
+        if (toClass.kind == ClassKind.ENUM_CLASS && fromClass?.kind == ClassKind.ENUM_CLASS) {
+            return builder.irEnumValueOf(receiverArgument, toClass)
+        }
+
+        val mapping = block.mapping()
+        val constructor = toClass.mappingConstructor()
+            ?: error("No primary constructor found for target type: ${toClass.name}")
+
+        return builder.reusing(receiverArgument, toType) { source ->
+            val remapper = BlockParameterRemapper(block, toType, source)
+            irCallConstructor(constructor.symbol, emptyList()).apply {
+                constructor.parameters.forEachIndexed { index, parameter ->
+                    if (parameter.kind != IrParameterKind.Regular) return@forEachIndexed
+                    val hasDefault = parameter.defaultValue != null
+                    val assigned = mapping[parameter.name]
+                    val ignored = mapping.containsKey(parameter.name) && assigned == null
+                    val value = when {
+                        assigned != null -> assigned.transform(remapper, null).let { convert(it, parameter.type) ?: it }
+                        // `field.ignore()`: fall back on the default value
+                        ignored && hasDefault -> null
+                        else -> irGetProperty(source, parameter.name)?.let { convert(it, parameter.type) }
+                    }
+                    when {
+                        value != null -> arguments[index] = value
+                        // No argument: the constructor applies its own default value. The default
+                        // expression itself is not copied, it may refer to other parameters and is
+                        // only a stub for classes from compiled dependencies.
+                        hasDefault -> Unit
+                        else -> error("Missing mapping for ${parameter.name} of ${toClass.name}")
+                    }
+                }
+            }
+        }!!
+    }
+
+    /**
+     * The statements of the mapper block: `field = value` (rewritten to `field.to(value)` by the
+     * FIR assign alterer) maps to the value, `field.ignore()` maps to null.
+     */
+    private fun IrFunctionExpression?.mapping(): Map<Name, IrExpression?> =
+        this?.function?.body.let { it as? IrBlockBody }
             ?.statements.orEmpty()
             // Unwrap IrTypeOperatorCall wrappers (e.g., coercion to Unit) to find the actual IrCall
-            .map { stmt ->
-                when (stmt) {
-                    is IrTypeOperatorCall -> stmt.argument as? IrCall ?: stmt
-                    else -> stmt
+            .map { statement ->
+                when (statement) {
+                    is IrTypeOperatorCall -> statement.argument as? IrCall ?: statement
+                    else -> statement
                 }
             }
             .filterIsInstance<IrCall>()
             .associate { call ->
-                val functionName = call.symbol.owner.name.identifier
-                when (functionName) {
-                    "to" -> {
-                        // `to` is used as assignment marker: age.to(value)
-                        // Extension receiver is the property getter call
-                        // First regular parameter is the value
-                        val extReceiverIndex = call.symbol.owner.parameters
-                            .indexOfFirst { it.kind == IrParameterKind.ExtensionReceiver }
-                            .takeIf { it >= 0 } ?: error("to must have an extension receiver parameter")
-                        val getterCall = call.arguments[extReceiverIndex] as? IrCall
-                            ?: error("to receiver must be a property getter call")
-                        val fieldName = getterCall.symbol.owner.correspondingPropertySymbol?.owner?.name
-                            ?: error("Cannot extract property name from to receiver")
-                        val valueIndex = call.symbol.owner.parameters
-                            .indexOfFirst { it.kind == IrParameterKind.Regular }
-                            .takeIf { it >= 0 } ?: error("to must have a value parameter")
-                        val valueExpr = call.arguments[valueIndex]
-                        fieldName to valueExpr
-                    }
-                    "ignore" -> {
-                        // Find the extension receiver index in the function's parameters
-                        val extReceiverIndex = call.symbol.owner.parameters
-                            .indexOfFirst { it.kind == IrParameterKind.ExtensionReceiver }
-                            .takeIf { it >= 0 } ?: error("ignore must have an extension receiver parameter")
-                        val getterCall = call.arguments[extReceiverIndex] as? IrCall
-                            ?: error("ignore receiver must be a property getter call")
-                        val fieldName = getterCall.symbol.owner.correspondingPropertySymbol?.owner?.name
-                            ?: error("Cannot extract property name from ignore receiver")
-                        fieldName to null
-                    }
-                    else -> error("Unknown mapping type in mapper lambda: $functionName")
+                val function = call.symbol.owner
+                val functionName = function.name.identifier
+                if (functionName != "to" && functionName != "ignore") {
+                    error("Unknown mapping type in mapper lambda: $functionName")
+                }
+                val receiverIndex = function.parameters
+                    .indexOfFirst { it.kind == IrParameterKind.ExtensionReceiver }
+                    .takeIf { it >= 0 } ?: error("$functionName must have an extension receiver parameter")
+                val getterCall = call.arguments[receiverIndex] as? IrCall
+                    ?: error("$functionName receiver must be a property getter call")
+                val fieldName = getterCall.symbol.owner.correspondingPropertySymbol?.owner?.name
+                    ?: error("Cannot extract property name from $functionName receiver")
+                if (functionName == "to") {
+                    val valueIndex = function.parameters
+                        .indexOfFirst { it.kind == IrParameterKind.Regular }
+                        .takeIf { it >= 0 } ?: error("to must have a value parameter")
+                    fieldName to call.arguments[valueIndex]
+                } else {
+                    fieldName to null
                 }
             }
 
-        val toTypeArgument = expression.typeArguments[0] ?: error("Could not resolve target type for mapper")
-        val fromTypeArgument = expression.typeArguments[1] ?: error("Could not resolve source type for mapper")
+    /**
+     * The mapper lambda has two parameters: the extension receiver (`$this$mapper`, the TO type
+     * being constructed) and a regular parameter (`it`, the FROM instance). The value expressions
+     * are moved out of the lambda, so references to both have to be replaced, at any depth of
+     * nested lambdas.
+     */
+    private inner class BlockParameterRemapper(
+        block: IrFunctionExpression?,
+        private val toType: IrType,
+        private val source: () -> IrExpression,
+    ) : IrElementTransformerVoid() {
+        private val itParamSymbol = block?.function?.parameters
+            ?.firstOrNull { it.kind == IrParameterKind.Regular || it.kind == IrParameterKind.Context }
+            ?.symbol
+        private val thisParamSymbol = block?.function?.parameters
+            ?.firstOrNull { it.kind == IrParameterKind.ExtensionReceiver }
+            ?.symbol
 
-        val remapper = object : IrElementTransformerVoid() {
-            // The mapper lambda has two parameters:
-            // 1. Extension receiver ($this$mapper): the TO type being constructed
-            // 2. Regular parameter (it): the FROM source instance
-            // When extracting value expressions from the lambda body, we need to remap
-            // both parameters. The FROM parameter (it) is replaced with the actual receiver.
-            // The TO parameter ($this$mapper) may be captured in nested lambda closures
-            // even if not explicitly used; we must also remap it to avoid dangling references
-            // after the lambda is removed from the IR tree.
-            val itParamSymbol = callArgument?.function?.parameters
-                ?.firstOrNull { it.kind == IrParameterKind.Regular || it.kind == IrParameterKind.Context }
-                ?.symbol
-            val thisParamSymbol = callArgument?.function?.parameters
-                ?.firstOrNull { it.kind == IrParameterKind.ExtensionReceiver }
-                ?.symbol
-
-            override fun visitGetValue(expression: IrGetValue): IrExpression {
-                val transformedGetValue = super.visitGetValue(expression)
-                if (expression.symbol == itParamSymbol) {
-                    return receiverArgument.deepCopyWithSymbols()
-                }
-                // The TO extension receiver ($this$mapper) may be captured by nested lambdas.
-                // Since the TO object is being constructed (not yet available), we replace
-                // references with the receiver argument. This is safe because the captured
-                // reference is never actually accessed at runtime — only present in the closure.
-                if (expression.symbol == thisParamSymbol) {
-                    return receiverArgument.deepCopyWithSymbols()
-                }
-                return transformedGetValue
-            }
+        override fun visitGetValue(expression: IrGetValue): IrExpression = when (expression.symbol) {
+            itParamSymbol -> source()
+            // The TO object does not exist yet, so there is nothing to refer to. The reference
+            // still shows up when the block calls a function on the implicit receiver, most
+            // commonly `runCatching { }`, which resolves to `T.runCatching` with the TO receiver.
+            // Such a call only passes the receiver along; null is a value every such use accepts,
+            // unlike the FROM instance, which fails the casts to TO that the callee performs.
+            thisParamSymbol -> DeclarationIrBuilder(context, expression.symbol, expression.startOffset, expression.endOffset)
+                .run { irImplicitCast(irNull(), toType.makeNullable()) }
+            else -> super.visitGetValue(expression)
         }
-
-        val toShape = toTypeArgument.convertShape()
-        val fromShape = fromTypeArgument.convertShape()
-
-        // Direct enum-to-enum mapping: use valueOf(name)
-        if (toShape.isEnum() && fromShape.isEnum()) {
-            return builder.construct(receiverArgument, toShape, fromShape)
-        }
-
-        val toConstructor = toShape.constructor
-            ?: error("No primary constructor found for target type: ${toTypeArgument.classOrNull?.owner?.name}")
-        val constructorCall = builder.irCallConstructor(toConstructor.symbol, emptyList()).apply {
-            toShape.fields.onEachIndexed { index, field ->
-
-                val mappedValue =
-                    if (mapping.containsKey(field.name)) {
-                        mapping[field.name] ?: toConstructor.defaultValue(index)
-                    } else {
-                        fromTypeArgument.readableProperties()
-                            .find { it == field }
-                            ?.let { sourceField ->
-                                val property = builder.irGetPropertyByName(
-                                    receiver = receiverArgument,
-                                    propertyName = field.name
-                                )
-                                when {
-                                    // Widening: Int -> Long etc.
-                                    property != null && isWideningAllowed(sourceField.type, field.type) ->
-                                        builder.irWideningCall(property, field.type)
-                                    // Unwrap: value class -> inner type
-                                    property != null && sourceField.type.isValueClass() && !field.type.isValueClass() ->
-                                        builder.irValueClassUnwrap(property, sourceField.type)
-                                    // Wrap: inner type -> value class
-                                    property != null && !sourceField.type.isValueClass() && field.type.isValueClass() ->
-                                        builder.irValueClassWrap(property, field.type)
-                                    // Value-to-value: different value classes with same inner type
-                                    property != null && sourceField.type.isValueClass() && field.type.isValueClass()
-                                        && sourceField.type.makeNotNull() != field.type.makeNotNull() ->
-                                        builder.irValueClassWrap(
-                                            builder.irValueClassUnwrap(property, sourceField.type),
-                                            field.type
-                                        )
-                                    else -> property
-                                }
-                            }
-                            ?: toConstructor.defaultValue(index)
-                    }
-
-                collector.info("mappedValue: $mappedValue")
-                arguments[index] =
-                    if (mappedValue == null) {
-                        val receiver = builder.irGetPropertyByName(
-                            receiver = receiverArgument,
-                            propertyName = field.name
-                        ) ?: error("Could not resolve property ${field.name}")
-                        if (field.type.isKotlinList() && receiver.type.isKotlinList()) {
-                            val toElemType = field.type.listElementType()
-                            val fromElemType = receiver.type.listElementType()
-                            if (toElemType != null && fromElemType != null && toElemType.makeNotNull() != fromElemType.makeNotNull()) {
-                                builder.irListMap(receiver, fromElemType, toElemType)
-                            } else {
-                                receiver
-                            }
-                        } else {
-                            builder.construct(
-                                expression = receiver,
-                                toShape = field.type.convertShape(),
-                                fromShape = receiver.type.convertShape()
-                            )
-                        }
-                    } else {
-                        mappedValue.transform(remapper, null)
-                    }
-            }
-        }
-
-        return constructorCall
     }
 
-    private fun IrConstructor.defaultValue(index: Int) = parameters[index].defaultValue?.expression
+    /**
+     * Converts [expression] to [to]. Returns null when there is no conversion; the FIR checker
+     * reports those cases before this runs.
+     */
+    private fun IrBuilderWithScope.convert(
+        expression: IrExpression,
+        to: IrType,
+        inProgress: Set<Pair<IrClass, IrClass>> = emptySet(),
+    ): IrExpression? {
+        val from = expression.type
+        // Same type, a subtype (MutableSet for Set, Circle for Shape) or null for a nullable type
+        if (from.isSubtypeOf(to, typeSystem)) return expression
+        if (!from.isNullable()) return convertNotNull(expression, from, to, inProgress)
+        if (!to.isNullable()) return null
 
-    private fun IrType.convertShape(): Shape {
-        val typeArgumentClass = classOrNull?.owner ?: error("Could not resolve target class for mapper")
-        // If this is a Kotlin List interface, it doesn't have a constructor and will be handled specially elsewhere
-        if (typeArgumentClass.fqNameWhenAvailable?.asString() == "kotlin.collections.List") {
-            error("List type should be handled without convertShape")
+        // A nullable value that needs converting: `value?.let { convert(it) }`
+        return reusing(expression, to) { value ->
+            val notNull = from.makeNotNull()
+            val converted = convertNotNull(irImplicitCast(value(), notNull), notNull, to, inProgress)
+                ?: return@reusing null
+            irIfNull(to, value(), irNull(), converted)
         }
-        val typeArgumentConstructor = typeArgumentClass.constructors.firstOrNull()
-        val fields = if (typeArgumentConstructor != null) {
-            typeArgumentConstructor.parameters.map { Field(it.name, it.type) }
-        } else {
-            readableProperties()
-        }
-        return Shape(this, typeArgumentConstructor, fields)
     }
 
-    private fun IrType.isKotlinList(): Boolean =
-        classOrNull?.owner?.fqNameWhenAvailable?.asString() == "kotlin.collections.List"
+    private fun IrBuilderWithScope.convertNotNull(
+        expression: IrExpression,
+        from: IrType,
+        to: IrType,
+        inProgress: Set<Pair<IrClass, IrClass>>,
+    ): IrExpression? {
+        val target = to.makeNotNull()
+        val fromClass = from.classOrNull?.owner ?: return null
+        val toClass = target.classOrNull?.owner ?: return null
 
-    private fun IrType.listElementType(): IrType? =
-        (this as? IrSimpleType)?.arguments?.firstOrNull()?.let {
-            (it as? IrType) ?: (it as? org.jetbrains.kotlin.ir.types.IrTypeProjection)?.type
+        // Numeric widening: Int -> Long etc.
+        if (isWideningAllowed(from, target)) return irWideningCall(expression, fromClass, toClass)
+
+        // Value classes: unwrap, wrap, or re-wrap into another value class
+        if (fromClass.isValue || toClass.isValue) {
+            val fromInner = fromClass.valueClassProperty()
+            val toInner = toClass.valueClassConstructor()
+            return when {
+                fromClass.isValue && toClass.isValue ->
+                    if (fromInner != null && toInner != null &&
+                        fromInner.getter!!.returnType.isSubtypeOf(toInner.parameters.single().type, typeSystem)
+                    ) irValueClassWrap(irValueClassUnwrap(expression, fromInner), toInner) else null
+                fromClass.isValue ->
+                    if (fromInner != null && fromInner.getter!!.returnType.isSubtypeOf(target, typeSystem))
+                        irValueClassUnwrap(expression, fromInner) else null
+                else ->
+                    if (toInner != null && from.isSubtypeOf(toInner.parameters.single().type, typeSystem))
+                        irValueClassWrap(expression, toInner) else null
+            }
         }
 
-    private fun IrBuilder.irListMap(listExpr: IrExpression, fromElemType: IrType, toElemType: IrType): IrExpression {
+        // Enums: by entry name
+        if (fromClass.kind == ClassKind.ENUM_CLASS || toClass.kind == ClassKind.ENUM_CLASS) {
+            if (fromClass.kind != toClass.kind) return null
+            return irEnumValueOf(expression, toClass)
+        }
+
+        // Lists: element by element
+        if (fromClass.classId == StandardClassIds.List && toClass.classId == StandardClassIds.List) {
+            val fromElement = from.firstTypeArgument() ?: return null
+            val toElement = target.firstTypeArgument() ?: return null
+            return irListMap(expression, fromElement, toElement, inProgress)
+        }
+
+        // Classes: every constructor parameter of the target is read from the same-named property
+        val constructor = toClass.mappingConstructor() ?: return null
+        if (toClass.kind != ClassKind.CLASS || toClass.modality == Modality.ABSTRACT || toClass.modality == Modality.SEALED) return null
+        if (constructor.parameters.isEmpty()) return null
+        val pair = fromClass to toClass
+        if (pair in inProgress) return null
+        return reusing(expression, target) { source ->
+            irCallConstructor(constructor.symbol, emptyList()).apply {
+                constructor.parameters.forEachIndexed { index, parameter ->
+                    if (parameter.kind != IrParameterKind.Regular) return@forEachIndexed
+                    val value = irGetProperty(source, parameter.name)
+                        ?.let { convert(it, parameter.type, inProgress + pair) }
+                    when {
+                        value != null -> arguments[index] = value
+                        parameter.defaultValue != null -> Unit
+                        else -> return@reusing null
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Makes [expression] available to [body] as often as needed while evaluating it only once:
+     * anything but a plain variable read is stored in a temporary first.
+     */
+    private fun IrBuilderWithScope.reusing(
+        expression: IrExpression,
+        resultType: IrType,
+        body: IrBuilderWithScope.(() -> IrExpression) -> IrExpression?,
+    ): IrExpression? {
+        if (expression is IrGetValue) return body { expression.deepCopyWithSymbols() }
+        var result: IrExpression? = null
+        val block = irBlock(resultType = resultType) {
+            val temporary = irTemporary(expression)
+            result = body { irGet(temporary) }
+            result?.let { +it }
+        }
+        return block.takeIf { result != null }
+    }
+
+    /** The constructor a mapper calls: the primary one, or else the first declared. */
+    private fun IrClass.mappingConstructor(): IrConstructor? = primaryConstructor ?: constructors.firstOrNull()
+
+    private fun IrClass.property(name: Name): IrProperty? =
+        declarations.filterIsInstance<IrProperty>().firstOrNull { it.name == name && it.getter != null }
+
+    private fun IrBuilderWithScope.irGetProperty(receiver: () -> IrExpression, name: Name): IrExpression? {
+        val instance = receiver()
+        val getter = instance.type.classOrNull?.owner?.property(name)?.getter ?: return null
+        return irCall(getter.symbol).apply { dispatchReceiver = instance }
+    }
+
+    private fun IrType.firstTypeArgument(): IrType? =
+        (this as? IrSimpleType)?.arguments?.firstOrNull()?.let { (it as? IrTypeProjection)?.type }
+
+    private fun IrBuilderWithScope.irListMap(
+        listExpr: IrExpression,
+        fromElemType: IrType,
+        toElemType: IrType,
+        inProgress: Set<Pair<IrClass, IrClass>>,
+    ): IrExpression? {
         val pluginContext = this@KMapperIrBuildMapperVisitor.context
 
         // Find kotlin.collections.Iterable.map extension function
@@ -263,22 +335,22 @@ class KMapperIrBuildMapperVisitor(
             val fn = symbol.owner
             fn.parameters.any { p ->
                 p.kind == IrParameterKind.ExtensionReceiver
-                    && p.type.classOrNull?.owner?.fqNameWhenAvailable?.asString() == "kotlin.collections.Iterable"
+                    && p.type.classOrNull?.owner?.classId == StandardClassIds.Iterable
             } && fn.typeParameters.size == 2
         }
 
-        // Create lambda function: { it: FromElem -> construct(it) }
+        // Create lambda function: { it: FromElem -> convert(it) }
         val lambdaFun = pluginContext.irFactory.createSimpleFunction(
             startOffset = UNDEFINED_OFFSET,
             endOffset = UNDEFINED_OFFSET,
             origin = IrDeclarationOrigin.LOCAL_FUNCTION_FOR_LAMBDA,
             name = Name.special("<anonymous>"),
-            visibility = org.jetbrains.kotlin.descriptors.DescriptorVisibilities.LOCAL,
+            visibility = DescriptorVisibilities.LOCAL,
             isInline = false,
             isExpect = false,
             returnType = toElemType,
-            modality = org.jetbrains.kotlin.descriptors.Modality.FINAL,
-            symbol = org.jetbrains.kotlin.ir.symbols.impl.IrSimpleFunctionSymbolImpl(),
+            modality = Modality.FINAL,
+            symbol = IrSimpleFunctionSymbolImpl(),
             isTailrec = false,
             isSuspend = false,
             isOperator = false,
@@ -293,7 +365,7 @@ class KMapperIrBuildMapperVisitor(
             name = Name.identifier("it"),
             type = fromElemType,
             isAssignable = false,
-            symbol = org.jetbrains.kotlin.ir.symbols.impl.IrValueParameterSymbolImpl(),
+            symbol = IrValueParameterSymbolImpl(),
             varargElementType = null,
             isCrossinline = false,
             isNoinline = false,
@@ -302,21 +374,17 @@ class KMapperIrBuildMapperVisitor(
         lambdaParam.parent = lambdaFun
         lambdaFun.parameters = listOf(lambdaParam)
 
-        // Build body: return construct(get(lambdaParam))
+        // Build body: return convert(get(lambdaParam))
         val lambdaBuilder = DeclarationIrBuilder(pluginContext, lambdaFun.symbol)
-        val paramGet = lambdaBuilder.irGet(lambdaParam)
-
-        val toElemShape = toElemType.convertShape()
-        val fromElemShape = fromElemType.convertShape()
-        val constructedExpr = lambdaBuilder.construct(paramGet, toElemShape, fromElemShape)
+        val converted = lambdaBuilder.convert(lambdaBuilder.irGet(lambdaParam), toElemType, inProgress) ?: return null
 
         val body = pluginContext.irFactory.createBlockBody(UNDEFINED_OFFSET, UNDEFINED_OFFSET)
-        body.statements.add(lambdaBuilder.irReturn(constructedExpr))
+        body.statements.add(lambdaBuilder.irReturn(converted))
         lambdaFun.body = body
 
         // Create Function1<FromElem, ToElem> type for the lambda
         val function1Symbol = pluginContext.referenceClass(
-            org.jetbrains.kotlin.name.ClassId(FqName("kotlin"), Name.identifier("Function1"))
+            ClassId(FqName("kotlin"), Name.identifier("Function1"))
         ) ?: error("Cannot find kotlin.Function1")
         val lambdaType = function1Symbol.typeWith(fromElemType, toElemType)
 
@@ -331,8 +399,8 @@ class KMapperIrBuildMapperVisitor(
         // Build call: listExpr.map(lambda)
         val mapOwner = mapFunSymbol.owner
         return irCall(mapFunSymbol).apply {
-            (typeArguments as MutableList<IrType?>)[0] = fromElemType
-            (typeArguments as MutableList<IrType?>)[1] = toElemType
+            typeArguments[0] = fromElemType
+            typeArguments[1] = toElemType
 
             // Set extension receiver (the list)
             val extReceiverIndex = mapOwner.parameters.indexOfFirst { p -> p.kind == IrParameterKind.ExtensionReceiver }
@@ -344,129 +412,41 @@ class KMapperIrBuildMapperVisitor(
         }
     }
 
-    // Returns all readable properties (with a getter) as fields: used to detect available source fields.
-    private fun IrType.readableProperties(): List<Field> {
-        val typeArgumentClass = classOrNull?.owner ?: error("Could not resolve target class for mapper")
-        return typeArgumentClass.declarations
-            .filterIsInstance<IrProperty>()
-            .filter { it.getter != null }
-            .map { prop -> Field(prop.name, prop.getter!!.returnType) }
-    }
-
-    private fun IrBuilder.irGetPropertyByName(receiver: IrExpression, propertyName: Name): IrExpression? {
-        val receiverClass = receiver.type.classOrNull?.owner
-            ?: error("Receiver type has no class owner for property $propertyName")
-
-        val property = receiverClass.declarations
-            .filterIsInstance<IrProperty>()
-            .firstOrNull { it.name == propertyName }
-            ?.getter
-
-        return property?.symbol
-            ?.let {
-                irCall(it).apply {
-                    dispatchReceiver = receiver
-                }
-            }
-    }
-
-    private fun IrBuilder.irWideningCall(receiver: IrExpression, targetType: IrType): IrExpression {
-        val targetClassId = targetType.makeNotNull().classOrNull?.owner?.classId
-            ?: error("Cannot resolve target class for widening")
-        val conversionName = "to${targetClassId.shortClassName.asString()}"
-        val sourceClass = receiver.type.makeNotNull().classOrNull?.owner
-            ?: error("Cannot resolve source class for widening")
-        val conversionFunction = sourceClass.declarations
+    private fun IrBuilderWithScope.irWideningCall(receiver: IrExpression, fromClass: IrClass, toClass: IrClass): IrExpression {
+        val conversionName = "to${toClass.name.asString()}"
+        val conversionFunction = fromClass.declarations
             .filterIsInstance<IrSimpleFunction>()
             .firstOrNull { it.name.asString() == conversionName }
-            ?: error("No $conversionName function found on ${sourceClass.name}")
+            ?: error("No $conversionName function found on ${fromClass.name}")
         return irCall(conversionFunction.symbol).apply {
             dispatchReceiver = receiver
         }
     }
 
-    private fun IrBuilder.irValueClassUnwrap(receiver: IrExpression, valueClassType: IrType): IrExpression {
-        val irClass = valueClassType.classOrNull?.owner ?: error("Cannot resolve value class")
-        val property = irClass.declarations
-            .filterIsInstance<IrProperty>()
-            .firstOrNull { it.getter != null }
-            ?: error("No property found in value class ${irClass.name}")
-        return irCall(property.getter!!.symbol).apply {
+    private fun IrClass.valueClassProperty(): IrProperty? =
+        valueClassConstructor()?.parameters?.single()?.let { property(it.name) }
+
+    // A single parameter only: multi-field value classes are not supported.
+    private fun IrClass.valueClassConstructor(): IrConstructor? =
+        mappingConstructor()?.takeIf { isValue && it.parameters.size == 1 }
+
+    private fun IrBuilderWithScope.irValueClassUnwrap(receiver: IrExpression, property: IrProperty): IrExpression =
+        irCall(property.getter!!.symbol).apply {
             dispatchReceiver = receiver
         }
-    }
 
-    private fun IrBuilder.irValueClassWrap(receiver: IrExpression, targetType: IrType): IrExpression {
-        val irClass = targetType.classOrNull?.owner ?: error("Cannot resolve value class for wrapping")
-        val constructor = irClass.constructors.firstOrNull()
-            ?: error("No constructor found for value class ${irClass.name}")
-        return irCallConstructor(constructor.symbol, emptyList()).apply {
-            arguments[0] = receiver
+    private fun IrBuilderWithScope.irValueClassWrap(value: IrExpression, constructor: IrConstructor): IrExpression =
+        irCallConstructor(constructor.symbol, emptyList()).apply {
+            arguments[0] = value
         }
+
+    private fun IrBuilderWithScope.irEnumValueOf(expression: IrExpression, toClass: IrClass): IrExpression {
+        val valueOfFun = toClass.declarations
+            .filterIsInstance<IrSimpleFunction>()
+            .firstOrNull { it.name.asString() == "valueOf" }
+            ?: error("No valueOf function found for enum")
+        val nameValue = irGetProperty({ expression }, Name.identifier("name"))
+            ?: error("No name property found for enum")
+        return irCall(valueOfFun.symbol).apply { arguments[0] = nameValue }
     }
-
-    private fun IrBuilder.construct(
-        expression: IrExpression,
-        toShape: Shape,
-        fromShape: Shape
-    ): IrExpression =
-
-        // If both sides are kotlin.collections.List, map elements if types differ
-        if (toShape.type.isKotlinList() && fromShape.type.isKotlinList()) {
-            val toElemType = toShape.type.listElementType()
-            val fromElemType = fromShape.type.listElementType()
-            if (toElemType != null && fromElemType != null && toElemType.makeNotNull() != fromElemType.makeNotNull()) {
-                irListMap(expression, fromElemType, toElemType)
-            } else {
-                expression
-            }
-
-        // Construct Enum Class
-        } else if (toShape.isEnum() && fromShape.isEnum()) {
-            val valueOfFun = toShape.type.makeNotNull()
-                .classOrNull?.owner?.declarations
-                ?.filterIsInstance<IrSimpleFunction>()
-                ?.firstOrNull { it.name.asString() == "valueOf" }
-                ?: error("No valueOf function found for enum")
-            val nameValue = irGetPropertyByName(receiver = expression, propertyName = Name.identifier("name"))
-            irCall(valueOfFun.symbol).apply { arguments[0] = nameValue }
-
-            // Construct Data Class
-        } else {
-            val constructor = toShape.constructor
-                ?: error("No primary constructor found for target type: ${toShape.type.classOrNull?.owner?.name}")
-            irCallConstructor(constructor.symbol, emptyList()).apply {
-                collector.info("Mapping constructor: ${toShape}")
-                toShape.fields.onEachIndexed { index, (name, type) ->
-                    val property = irGetPropertyByName(expression, name) ?: error("Could not resolve property $name")
-                    arguments[index] =
-                        when {
-                            type.run { isPrimitiveType() || isString() } -> {
-                                when {
-                                    // Unwrap value class to primitive
-                                    property.type.isValueClass() && !type.isValueClass() ->
-                                        irValueClassUnwrap(property, property.type)
-                                    // Widening
-                                    property.type.makeNotNull() != type.makeNotNull()
-                                        && isWideningAllowed(property.type, type) ->
-                                        irWideningCall(property, type)
-                                    else -> property
-                                }
-                            }
-                            // Wrap primitive into value class
-                            type.isValueClass() && !property.type.isValueClass() ->
-                                irValueClassWrap(property, type)
-                            // Value-to-value: different value classes, same inner type
-                            type.isValueClass() && property.type.isValueClass()
-                                && type.makeNotNull() != property.type.makeNotNull() ->
-                                irValueClassWrap(irValueClassUnwrap(property, property.type), type)
-                            else -> construct(
-                                property,
-                                toShape = toShape.fields[index].type.convertShape(),
-                                fromShape = fromShape.fields[index].type.convertShape()
-                            )
-                        }
-                }
-            }
-        }
 }

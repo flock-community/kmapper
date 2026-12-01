@@ -6,7 +6,7 @@ import org.junit.jupiter.api.Test
 class BasicMappingTest {
 
     val options = IntegrationTest.Options(
-        kotlinVersion = "2.4.20",
+        kotlinVersion = "2.4.21",
     )
 
     @Test
@@ -579,8 +579,8 @@ class BasicMappingTest {
                         """
                         |plugins {
                         |    id("community.flock.kmapper") version "0.0.0-SNAPSHOT"
-                        |    kotlin("jvm") version "2.4.20"
-                        |    kotlin("plugin.serialization") version "2.4.20"
+                        |    kotlin("jvm") version "2.4.21"
+                        |    kotlin("plugin.serialization") version "2.4.21"
                         |    application
                         |}
                         |repositories {
