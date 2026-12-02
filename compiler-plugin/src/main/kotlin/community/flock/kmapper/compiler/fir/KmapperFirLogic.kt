@@ -5,6 +5,7 @@ import org.jetbrains.kotlin.descriptors.Modality
 import org.jetbrains.kotlin.descriptors.Visibilities
 import org.jetbrains.kotlin.fir.FirSession
 import org.jetbrains.kotlin.fir.declarations.DirectDeclarationsAccess
+import org.jetbrains.kotlin.fir.declarations.FirResolvePhase
 import org.jetbrains.kotlin.fir.declarations.FirEnumEntry
 import org.jetbrains.kotlin.fir.declarations.constructors
 import org.jetbrains.kotlin.fir.declarations.declaredProperties
@@ -13,10 +14,15 @@ import org.jetbrains.kotlin.fir.declarations.utils.isEnumClass
 import org.jetbrains.kotlin.fir.declarations.utils.isInlineOrValue
 import org.jetbrains.kotlin.fir.declarations.utils.modality
 import org.jetbrains.kotlin.fir.declarations.utils.visibility
+import org.jetbrains.kotlin.fir.resolve.ScopeSession
 import org.jetbrains.kotlin.fir.resolve.fullyExpandedType
+import org.jetbrains.kotlin.fir.resolve.scope
 import org.jetbrains.kotlin.fir.resolve.toRegularClassSymbol
+import org.jetbrains.kotlin.fir.scopes.CallableCopyTypeCalculator
+import org.jetbrains.kotlin.fir.scopes.processAllProperties
 import org.jetbrains.kotlin.fir.symbols.SymbolInternals
 import org.jetbrains.kotlin.fir.symbols.impl.FirConstructorSymbol
+import org.jetbrains.kotlin.fir.symbols.impl.FirPropertySymbol
 import org.jetbrains.kotlin.fir.symbols.impl.FirRegularClassSymbol
 import org.jetbrains.kotlin.fir.types.ConeClassLikeType
 import org.jetbrains.kotlin.fir.types.ConeKotlinType
@@ -100,12 +106,41 @@ fun canConvert(
     if (parameters.isEmpty()) return false
     val pair = sourceClass.classId to targetClass.classId
     if (pair in inProgress) return false
-    val sourceProperties = sourceClass.declaredProperties(session).associate { it.name to it.resolvedReturnType }
+    val sourceProperties = source.sourceProperties()
     return parameters.all { parameter ->
         val sourceProperty = sourceProperties[parameter.name]
         (sourceProperty != null && canConvert(sourceProperty, parameter.resolvedReturnType, inProgress + pair)) ||
             parameter.hasDefaultValue
     }
+}
+
+/**
+ * The properties a mapper can read from a value of this type, with their types: the ones its class
+ * declares and the ones it inherits from superclasses and interfaces. An overridden property is
+ * taken once, with the type of the override. Inherited properties count only when they are public
+ * or internal; a protected one cannot be read from the mapper.
+ *
+ * `KMapperIrBuildMapperVisitor.property` has to find the same properties.
+ */
+context(session: FirSession)
+fun ConeKotlinType.sourceProperties(scopeSession: ScopeSession = ScopeSession()): Map<Name, ConeKotlinType> {
+    val type = fullyExpandedType(session).withNullability(nullable = false, session.typeContext)
+    val sourceClass = type.toRegularClassSymbol(session) ?: return emptyMap()
+    val declared = sourceClass.declaredProperties(session).associate { it.name to it.resolvedReturnType }
+    val scope = type.scope(
+        useSiteSession = session,
+        scopeSession = scopeSession,
+        callableCopyTypeCalculator = CallableCopyTypeCalculator.CalculateDeferredForceLazyResolution,
+        requiredMembersPhase = FirResolvePhase.STATUS,
+    ) ?: return declared
+    val inherited = buildMap {
+        scope.processAllProperties { symbol ->
+            if (symbol !is FirPropertySymbol || symbol.name in declared || symbol.name in this) return@processAllProperties
+            if (symbol.visibility != Visibilities.Public && symbol.visibility != Visibilities.Internal) return@processAllProperties
+            put(symbol.name, symbol.resolvedReturnType)
+        }
+    }
+    return declared + inherited
 }
 
 /** The constructor a mapper calls: the primary one, or else the first declared. */

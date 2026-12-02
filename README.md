@@ -301,6 +301,19 @@ data class User(val name: String, val roles: Set<String>, val shape: Shape)
 val user: User = UserEntity("John", mutableSetOf("admin"), Circle(1)).mapper()
 ```
 
+### Inherited Properties
+
+Properties the source inherits, from an abstract or open superclass (at any depth) or from an interface, are source properties just like the ones it declares. An overridden property is read with the type of the override. Inherited properties have to be public or internal; a protected one is not read.
+
+```kotlin
+abstract class AbstractCodeEntity(open val code: String)
+class ClientEntity(code: String, val name: String) : AbstractCodeEntity(code)
+
+data class Client(val code: String, val name: String)
+
+val client: Client = ClientEntity("C1", "DHL").mapper()
+```
+
 ### Default Values
 
 Target parameters with default values don't require a mapping when no matching source property exists:

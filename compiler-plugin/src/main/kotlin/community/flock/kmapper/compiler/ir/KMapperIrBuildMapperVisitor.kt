@@ -308,8 +308,16 @@ class KMapperIrBuildMapperVisitor(
     /** The constructor a mapper calls: the primary one, or else the first declared. */
     private fun IrClass.mappingConstructor(): IrConstructor? = primaryConstructor ?: constructors.firstOrNull()
 
+    /**
+     * The property [name] of this class, declared or inherited. An inherited property shows up as
+     * a fake override, which carries the type as seen from this class. Like `sourceProperties` in
+     * the FIR checker, inherited properties count only when they are public or internal.
+     */
     private fun IrClass.property(name: Name): IrProperty? =
-        declarations.filterIsInstance<IrProperty>().firstOrNull { it.name == name && it.getter != null }
+        declarations.filterIsInstance<IrProperty>().firstOrNull {
+            it.name == name && it.getter != null &&
+                (!it.isFakeOverride || it.visibility == DescriptorVisibilities.PUBLIC || it.visibility == DescriptorVisibilities.INTERNAL)
+        }
 
     private fun IrBuilderWithScope.irGetProperty(receiver: () -> IrExpression, name: Name): IrExpression? {
         val instance = receiver()

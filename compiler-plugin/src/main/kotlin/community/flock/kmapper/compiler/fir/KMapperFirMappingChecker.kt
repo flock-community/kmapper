@@ -10,7 +10,6 @@ import org.jetbrains.kotlin.fir.analysis.checkers.context.CheckerContext
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.ExpressionCheckers
 import org.jetbrains.kotlin.fir.analysis.checkers.expression.FirCallChecker
 import org.jetbrains.kotlin.fir.analysis.extensions.FirAdditionalCheckersExtension
-import org.jetbrains.kotlin.fir.declarations.declaredProperties
 import org.jetbrains.kotlin.fir.declarations.hasAnnotation
 import org.jetbrains.kotlin.fir.declarations.utils.isEnumClass
 import org.jetbrains.kotlin.fir.expressions.FirAnonymousFunctionExpression
@@ -57,8 +56,7 @@ class KMapperFirMappingChecker(private val session: FirSession) : FirCallChecker
         }
 
         val parameters = toClass.mappingConstructor()?.valueParameterSymbols ?: return
-        val sourceProperties = fromClass?.declaredProperties(session).orEmpty()
-            .associate { it.name to it.resolvedReturnType }
+        val sourceProperties = fromType.sourceProperties(context.scopeSession)
         val mapping = function.mappingBlock()
 
         val missing = parameters.filterNot { parameter ->
